@@ -1,0 +1,15 @@
+[package]
+name = "veloce-renderer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+anyhow.workspace = true
+tracing.workspace = true
+wgpu.workspace = true
+winit.workspace = true
+pollster.workspace = true
+
+veloce-model = { path = "../veloce-model" }
+veloce-live2d = { path = "../veloce-live2d" }

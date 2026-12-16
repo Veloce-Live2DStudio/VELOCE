@@ -1,0 +1,15 @@
+
+/target/
+/.vscode/
+*.log
+.DS_Store
+Thumbs.db
+
+# Native build outputs and local SDK binaries
+*.obj
+*.exe
+*.dll
+*.lib
+
+# Local editor or backup files
+*.backup

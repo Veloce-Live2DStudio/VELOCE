@@ -1,0 +1,22 @@
+[package]
+name = "veloce-desktop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "veloce"
+path = "src/main.rs"
+
+[dependencies]
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+winit.workspace = true
+pollster.workspace = true
+
+veloce-core = { path = "../../crates/veloce-core" }
+veloce-renderer = { path = "../../crates/veloce-renderer" }
+veloce-model = { path = "../../crates/veloce-model" }
+
+veloce-live2d = { path = "../../crates/veloce-live2d" }
