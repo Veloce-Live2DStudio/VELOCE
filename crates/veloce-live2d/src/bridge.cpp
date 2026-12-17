@@ -2,6 +2,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
+#include <cmath>
 #include <fstream>
 #include <iterator>
 #include <limits>
@@ -167,6 +168,109 @@ unsigned int veloce_cubism_moc_version(
 int veloce_cubism_parameter_count(const VeloceCubismModel* handle) {
     return handle && handle->model
         ? csmGetParameterCount(handle->model) : -1;
+}
+
+int veloce_cubism_parameter_id_length(
+    const VeloceCubismModel* handle,
+    int parameter_index
+) {
+    if (!handle || !handle->model) return -1;
+
+    const int count = csmGetParameterCount(handle->model);
+    if (parameter_index < 0 || parameter_index >= count) return -1;
+
+    const char** ids = csmGetParameterIds(handle->model);
+    if (!ids || !ids[parameter_index]) return -1;
+
+    return static_cast<int>(std::strlen(ids[parameter_index]));
+}
+
+int veloce_cubism_copy_parameter_id(
+    const VeloceCubismModel* handle,
+    int parameter_index,
+    char* output,
+    int output_capacity
+) {
+    if (!handle || !handle->model || !output || output_capacity <= 0) {
+        return -1;
+    }
+
+    const int count = csmGetParameterCount(handle->model);
+    if (parameter_index < 0 || parameter_index >= count) return -1;
+
+    const char** ids = csmGetParameterIds(handle->model);
+    if (!ids || !ids[parameter_index]) return -1;
+
+    const std::size_t length = std::strlen(ids[parameter_index]);
+    if (length + 1 > static_cast<std::size_t>(output_capacity)) return -1;
+
+    std::memcpy(output, ids[parameter_index], length + 1);
+    return static_cast<int>(length);
+}
+
+float veloce_cubism_parameter_value(
+    const VeloceCubismModel* handle,
+    int parameter_index,
+    int value_kind
+) {
+    if (!handle || !handle->model) return std::numeric_limits<float>::quiet_NaN();
+
+    const int count = csmGetParameterCount(handle->model);
+    if (parameter_index < 0 || parameter_index >= count) {
+        return std::numeric_limits<float>::quiet_NaN();
+    }
+
+    const float* values = nullptr;
+
+    switch (value_kind) {
+        case 0:
+            values = csmGetParameterValues(handle->model);
+            break;
+        case 1:
+            values = csmGetParameterMinimumValues(handle->model);
+            break;
+        case 2:
+            values = csmGetParameterMaximumValues(handle->model);
+            break;
+        case 3:
+            values = csmGetParameterDefaultValues(handle->model);
+            break;
+        default:
+            return std::numeric_limits<float>::quiet_NaN();
+    }
+
+    return values ? values[parameter_index]
+                  : std::numeric_limits<float>::quiet_NaN();
+}
+
+int veloce_cubism_set_parameter_value(
+    VeloceCubismModel* handle,
+    int parameter_index,
+    float value
+) {
+    if (!handle || !handle->model || !std::isfinite(value)) return -1;
+
+    const int count = csmGetParameterCount(handle->model);
+    if (parameter_index < 0 || parameter_index >= count) return -1;
+
+    float* values = csmGetParameterValues(handle->model);
+    const float* minimums = csmGetParameterMinimumValues(handle->model);
+    const float* maximums = csmGetParameterMaximumValues(handle->model);
+
+    if (!values || !minimums || !maximums) return -1;
+
+    if (value < minimums[parameter_index]) value = minimums[parameter_index];
+    if (value > maximums[parameter_index]) value = maximums[parameter_index];
+
+    values[parameter_index] = value;
+    return 0;
+}
+
+int veloce_cubism_update_model(VeloceCubismModel* handle) {
+    if (!handle || !handle->model) return -1;
+
+    csmUpdateModel(handle->model);
+    return 0;
 }
 
 int veloce_cubism_part_count(const VeloceCubismModel* handle) {
@@ -586,6 +690,71 @@ int veloce_cubism_copy_drawable_color(
     output[3] = color.W;
 
     return 4;
+}
+
+int veloce_cubism_copy_drawable_frame(
+    const VeloceCubismModel* handle,
+    int drawable_index,
+    float* positions_output,
+    int position_float_capacity,
+    int* dynamic_flags_output,
+    float* opacity_output,
+    float* multiply_color_output,
+    float* screen_color_output
+) {
+    if (!handle || !handle->model || !positions_output ||
+        !dynamic_flags_output || !opacity_output ||
+        !multiply_color_output || !screen_color_output ||
+        position_float_capacity < 0) {
+        return -1;
+    }
+
+    const int count = csmGetDrawableCount(handle->model);
+    if (drawable_index < 0 || drawable_index >= count) return -1;
+
+    const int* vertex_counts = csmGetDrawableVertexCounts(handle->model);
+    const csmVector2** positions =
+        csmGetDrawableVertexPositions(handle->model);
+    const csmFlags* dynamic_flags =
+        csmGetDrawableDynamicFlags(handle->model);
+    const float* opacities = csmGetDrawableOpacities(handle->model);
+    const csmVector4* multiply_colors =
+        csmGetDrawableMultiplyColors(handle->model);
+    const csmVector4* screen_colors =
+        csmGetDrawableScreenColors(handle->model);
+
+    if (!vertex_counts || !positions || !dynamic_flags || !opacities ||
+        !multiply_colors || !screen_colors) {
+        return -1;
+    }
+
+    const int vertex_count = vertex_counts[drawable_index];
+    if (vertex_count < 0 || vertex_count > position_float_capacity / 2) {
+        return -1;
+    }
+    if (vertex_count > 0 && !positions[drawable_index]) return -1;
+
+    for (int vertex = 0; vertex < vertex_count; ++vertex) {
+        positions_output[vertex * 2] = positions[drawable_index][vertex].X;
+        positions_output[vertex * 2 + 1] = positions[drawable_index][vertex].Y;
+    }
+
+    *dynamic_flags_output = static_cast<int>(dynamic_flags[drawable_index]);
+    *opacity_output = opacities[drawable_index];
+
+    const csmVector4& multiply = multiply_colors[drawable_index];
+    multiply_color_output[0] = multiply.X;
+    multiply_color_output[1] = multiply.Y;
+    multiply_color_output[2] = multiply.Z;
+    multiply_color_output[3] = multiply.W;
+
+    const csmVector4& screen = screen_colors[drawable_index];
+    screen_color_output[0] = screen.X;
+    screen_color_output[1] = screen.Y;
+    screen_color_output[2] = screen.Z;
+    screen_color_output[3] = screen.W;
+
+    return vertex_count * 2;
 }
 
 }

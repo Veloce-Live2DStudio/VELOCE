@@ -1,7 +1,7 @@
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::Path;
 
-use anyhow::{Context, Result, anyhow, bail};
+use anyhow::{anyhow, bail, Context, Result};
 
 pub const LIVE2D_MODULE_NAME: &str = "VELOCE Live2D Runtime";
 
@@ -14,6 +14,24 @@ unsafe extern "C" {
     fn veloce_cubism_moc_version(handle: *const c_void) -> u32;
 
     fn veloce_cubism_parameter_count(handle: *const c_void) -> c_int;
+    fn veloce_cubism_parameter_id_length(handle: *const c_void, parameter_index: c_int) -> c_int;
+    fn veloce_cubism_copy_parameter_id(
+        handle: *const c_void,
+        parameter_index: c_int,
+        output: *mut c_char,
+        output_capacity: c_int,
+    ) -> c_int;
+    fn veloce_cubism_parameter_value(
+        handle: *const c_void,
+        parameter_index: c_int,
+        value_kind: c_int,
+    ) -> f32;
+    fn veloce_cubism_set_parameter_value(
+        handle: *mut c_void,
+        parameter_index: c_int,
+        value: f32,
+    ) -> c_int;
+    fn veloce_cubism_update_model(handle: *mut c_void) -> c_int;
     fn veloce_cubism_part_count(handle: *const c_void) -> c_int;
     fn veloce_cubism_drawable_count(handle: *const c_void) -> c_int;
 
@@ -26,6 +44,17 @@ unsafe extern "C" {
         drawable_index: c_int,
         output: *mut f32,
         output_float_count: c_int,
+    ) -> c_int;
+
+    fn veloce_cubism_copy_drawable_frame(
+        handle: *const c_void,
+        drawable_index: c_int,
+        positions: *mut f32,
+        position_float_capacity: c_int,
+        dynamic_flags: *mut c_int,
+        opacity: *mut f32,
+        multiply_color: *mut f32,
+        screen_color: *mut f32,
     ) -> c_int;
 
     fn veloce_cubism_copy_uvs(
@@ -120,6 +149,27 @@ pub struct Drawable {
     pub metadata: DrawableMetadata,
 }
 
+#[derive(Debug, Clone)]
+pub struct DrawableFrame {
+    pub index: usize,
+    pub index_count: usize,
+    pub positions: Vec<[f32; 2]>,
+    pub dynamic_flags: u8,
+    pub opacity: f32,
+    pub multiply_color: [f32; 4],
+    pub screen_color: [f32; 4],
+}
+
+#[derive(Debug, Clone)]
+pub struct CubismParameter {
+    pub index: usize,
+    pub id: String,
+    pub value: f32,
+    pub minimum: f32,
+    pub maximum: f32,
+    pub default_value: f32,
+}
+
 pub struct CubismModel {
     handle: *mut c_void,
 }
@@ -163,6 +213,104 @@ impl CubismModel {
         self.read_count(unsafe { veloce_cubism_parameter_count(self.handle) })
     }
 
+    pub fn parameters(&self) -> Result<Vec<CubismParameter>> {
+        let count = self.parameter_count()?;
+        let mut parameters = Vec::with_capacity(count);
+
+        for parameter_index in 0..count {
+            let index = c_int::try_from(parameter_index)
+                .context("Parameter index exceeds native integer range")?;
+            let id_length = unsafe { veloce_cubism_parameter_id_length(self.handle, index) };
+
+            if id_length < 0 {
+                bail!("Could not read Cubism parameter ID at index {parameter_index}");
+            }
+
+            let capacity = id_length
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("Cubism parameter ID length overflow"))?;
+            let mut id_buffer = vec![0 as c_char; capacity as usize];
+            let copied_id = unsafe {
+                veloce_cubism_copy_parameter_id(
+                    self.handle,
+                    index,
+                    id_buffer.as_mut_ptr(),
+                    capacity,
+                )
+            };
+
+            if copied_id != id_length {
+                bail!("Could not copy Cubism parameter ID at index {parameter_index}");
+            }
+
+            let id = unsafe { CStr::from_ptr(id_buffer.as_ptr()) }
+                .to_string_lossy()
+                .into_owned();
+            let read_value = |value_kind: c_int, field: &str| -> Result<f32> {
+                let value =
+                    unsafe { veloce_cubism_parameter_value(self.handle, index, value_kind) };
+
+                if !value.is_finite() {
+                    bail!("Could not read Cubism parameter {field} for {id}");
+                }
+
+                Ok(value)
+            };
+
+            let value = read_value(0, "value")?;
+            let minimum = read_value(1, "minimum")?;
+            let maximum = read_value(2, "maximum")?;
+            let default_value = read_value(3, "default")?;
+
+            if minimum > maximum || default_value < minimum || default_value > maximum {
+                bail!("Cubism parameter {id} has an invalid value range");
+            }
+
+            parameters.push(CubismParameter {
+                index: parameter_index,
+                id,
+                value,
+                minimum,
+                maximum,
+                default_value,
+            });
+        }
+
+        Ok(parameters)
+    }
+
+    pub fn set_parameter_value(&mut self, parameter_index: usize, value: f32) -> Result<()> {
+        let count = self.parameter_count()?;
+
+        if parameter_index >= count {
+            bail!("Parameter index {parameter_index} is out of range (count: {count})");
+        }
+
+        if !value.is_finite() {
+            bail!("Cubism parameter value must be finite");
+        }
+
+        let index = c_int::try_from(parameter_index)
+            .context("Parameter index exceeds native integer range")?;
+        let result = unsafe { veloce_cubism_set_parameter_value(self.handle, index, value) };
+
+        if result != 0 {
+            bail!("Could not set Cubism parameter at index {parameter_index}");
+        }
+
+        Ok(())
+    }
+
+    pub fn update(&mut self) -> Result<()> {
+        let result = unsafe { veloce_cubism_update_model(self.handle) };
+
+        if result != 0 {
+            bail!("Could not update Cubism model");
+        }
+
+        Ok(())
+    }
+
     pub fn part_count(&self) -> Result<usize> {
         self.read_count(unsafe { veloce_cubism_part_count(self.handle) })
     }
@@ -174,23 +322,16 @@ impl CubismModel {
     pub fn render_orders(&self) -> Result<Vec<i32>> {
         let count = self.drawable_count()?;
 
-        let capacity = c_int::try_from(count)
-            .context("Drawable count exceeds the C integer range")?;
+        let capacity =
+            c_int::try_from(count).context("Drawable count exceeds the C integer range")?;
 
         let mut orders = vec![0 as c_int; count];
 
-        let written = unsafe {
-            veloce_cubism_copy_render_orders(
-                self.handle,
-                orders.as_mut_ptr(),
-                capacity,
-            )
-        };
+        let written =
+            unsafe { veloce_cubism_copy_render_orders(self.handle, orders.as_mut_ptr(), capacity) };
 
         if written != capacity {
-            bail!(
-                "Could not read Cubism render orders: expected {capacity}, got {written}"
-            );
+            bail!("Could not read Cubism render orders: expected {capacity}, got {written}");
         }
 
         Ok(orders)
@@ -450,17 +591,103 @@ impl CubismModel {
 
         for (index, rank) in render_orders.iter().enumerate() {
             if *rank < 0 || (*rank as usize) >= count {
-                bail!(
-                    "Invalid render rank {rank} for drawable {index}"
-                );
+                bail!("Invalid render rank {rank} for drawable {index}");
             }
         }
 
-        drawables.sort_by_key(|drawable| {
-            render_orders[drawable.index]
-        });
+        drawables.sort_by_key(|drawable| render_orders[drawable.index]);
 
         Ok(drawables)
+    }
+
+    pub fn refresh_drawables(&self, drawables: &mut [Drawable]) -> Result<()> {
+        let drawable_count = self.drawable_count()?;
+        if drawables.len() != drawable_count {
+            bail!(
+                "Drawable count changed from {} to {} during refresh",
+                drawables.len(),
+                drawable_count
+            );
+        }
+
+        for drawable in drawables {
+            if drawable.index >= drawable_count {
+                bail!("Drawable index {} is out of range", drawable.index);
+            }
+            if drawable.geometry.positions.is_empty() {
+                continue;
+            }
+
+            let index = c_int::try_from(drawable.index)
+                .context("Drawable index exceeds native integer range")?;
+            let float_capacity = drawable
+                .geometry
+                .positions
+                .len()
+                .checked_mul(2)
+                .context("Drawable position buffer size overflow")?;
+            let native_float_capacity = c_int::try_from(float_capacity)
+                .context("Drawable position buffer exceeds native integer range")?;
+            let mut dynamic_flags = 0;
+            let mut opacity = 0.0;
+            let mut multiply_color = [0.0; 4];
+            let mut screen_color = [0.0; 4];
+
+            let copied = unsafe {
+                veloce_cubism_copy_drawable_frame(
+                    self.handle,
+                    index,
+                    drawable.geometry.positions.as_mut_ptr().cast::<f32>(),
+                    native_float_capacity,
+                    &mut dynamic_flags,
+                    &mut opacity,
+                    multiply_color.as_mut_ptr(),
+                    screen_color.as_mut_ptr(),
+                )
+            };
+
+            if copied != native_float_capacity {
+                bail!(
+                    "Could not refresh drawable {} positions",
+                    drawable.metadata.id
+                );
+            }
+
+            drawable.metadata.dynamic_flags =
+                u8::try_from(dynamic_flags).context("Invalid dynamic drawable flags")?;
+            if !opacity.is_finite() {
+                bail!("Drawable opacity is not finite");
+            }
+            drawable.metadata.opacity = opacity;
+
+            if multiply_color
+                .iter()
+                .chain(screen_color.iter())
+                .any(|value| !value.is_finite())
+            {
+                bail!("Drawable color contains invalid values");
+            }
+            drawable.metadata.multiply_color = multiply_color;
+            drawable.metadata.screen_color = screen_color;
+        }
+
+        Ok(())
+    }
+
+    pub fn parameter_value(&self, parameter_index: usize) -> Result<f32> {
+        let count = self.parameter_count()?;
+        if parameter_index >= count {
+            bail!("Parameter index {parameter_index} is out of range (count: {count})");
+        }
+
+        let index = c_int::try_from(parameter_index)
+            .context("Parameter index exceeds native integer range")?;
+        let value = unsafe { veloce_cubism_parameter_value(self.handle, index, 0) };
+        if !value.is_finite() {
+            bail!("Could not read Cubism parameter at index {parameter_index}");
+        }
+
+        Ok(value)
     }
 
     fn read_count(&self, count: c_int) -> Result<usize> {

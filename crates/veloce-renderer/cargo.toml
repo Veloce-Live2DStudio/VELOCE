@@ -10,6 +10,11 @@ tracing.workspace = true
 wgpu.workspace = true
 winit.workspace = true
 pollster.workspace = true
+egui.workspace = true
+egui-wgpu.workspace = true
 
 veloce-model = { path = "../veloce-model" }
 veloce-live2d = { path = "../veloce-live2d" }
+
+[dev-dependencies]
+naga = { version = "24", features = ["wgsl-in"] }

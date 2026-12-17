@@ -18,8 +18,13 @@ license = "MIT"
 anyhow = "1"
 serde_json = "1"
 image = { version = "0.25", default-features = false, features = ["png"] }
+egui = "0.31"
+egui-wgpu = "0.31"
+egui-winit = { version = "0.31", default-features = false }
+rfd = { version = "0.15", default-features = false, features = ["common-controls-v6"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 wgpu = "24"
 winit = "0.30"
 pollster = "0.4"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
