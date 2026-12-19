@@ -13,6 +13,8 @@ use veloce_live2d::{Drawable, DrawableFrame};
 
 const MODEL_FIT_FRACTION: f32 = 0.8;
 const CLIP_MASK_SIZE: u32 = 2048;
+const MIN_MODEL_ZOOM: f32 = 0.5;
+const MAX_MODEL_ZOOM: f32 = 5.0;
 
 pub struct GpuTexture {
     pub index: usize,
@@ -137,6 +139,8 @@ pub struct Renderer {
     drawables: Vec<GpuDrawable>,
     drawable_lookup: Vec<Option<usize>>,
     model_bounds: Option<[f32; 4]>,
+    zoom: f32,
+    pan_pixels: [f32; 2],
 }
 
 impl Renderer {
@@ -459,6 +463,8 @@ impl Renderer {
             drawables: Vec::new(),
             drawable_lookup: Vec::new(),
             model_bounds: None,
+            zoom: 1.0,
+            pan_pixels: [0.0, 0.0],
         })
     }
 
@@ -688,7 +694,7 @@ impl Renderer {
             bail!("Cubism model has degenerate drawable bounds");
         }
 
-        let scales = projection_scales(bounds, self.config.width, self.config.height);
+        let scales = projection_scales(bounds, self.config.width, self.config.height, self.zoom);
         let mut drawable_lookup = vec![None; drawables.len()];
 
         for (render_rank, drawable) in drawables.iter().enumerate() {
@@ -789,6 +795,7 @@ impl Renderer {
                 opacity,
                 !mask_indices.is_empty(),
                 scales,
+                pan_clip_offset(self.pan_pixels, self.config.width, self.config.height),
                 metadata.multiply_color,
                 metadata.screen_color,
             );
@@ -861,6 +868,7 @@ impl Renderer {
         self.drawables = gpu_drawables;
         self.drawable_lookup = drawable_lookup;
         self.model_bounds = Some(bounds);
+        self.pan_pixels = [0.0, 0.0];
         self.update_drawable_uniforms();
 
         Ok(())
@@ -904,7 +912,7 @@ impl Renderer {
             .context("Cannot update drawables before initial upload")?;
         let center_x = (bounds[0] + bounds[2]) * 0.5;
         let center_y = (bounds[1] + bounds[3]) * 0.5;
-        let scales = projection_scales(bounds, self.config.width, self.config.height);
+        let scales = projection_scales(bounds, self.config.width, self.config.height, self.zoom);
         if normalized_offset.iter().any(|value| !value.is_finite()) {
             bail!("Model translation contains non-finite values");
         }
@@ -991,6 +999,7 @@ impl Renderer {
                     gpu_drawable.opacity,
                     !gpu_drawable.mask_indices.is_empty(),
                     scales,
+                    pan_clip_offset(self.pan_pixels, self.config.width, self.config.height),
                     gpu_drawable.multiply_color,
                     gpu_drawable.screen_color,
                 );
@@ -1034,18 +1043,54 @@ impl Renderer {
         self.update_drawable_uniforms();
     }
 
+    pub fn zoom(&self) -> f32 {
+        self.zoom
+    }
+
+    pub fn set_zoom(&mut self, zoom: f32) -> Result<()> {
+        if !zoom.is_finite() {
+            bail!("Model zoom must be finite");
+        }
+
+        self.zoom = zoom.clamp(MIN_MODEL_ZOOM, MAX_MODEL_ZOOM);
+        self.update_drawable_uniforms();
+        Ok(())
+    }
+
+    pub fn pan_by_pixels(&mut self, delta: [f32; 2]) -> Result<()> {
+        if delta.iter().any(|value| !value.is_finite()) {
+            bail!("Model pan delta must be finite");
+        }
+
+        let next_pan = [self.pan_pixels[0] + delta[0], self.pan_pixels[1] + delta[1]];
+        if next_pan.iter().any(|value| !value.is_finite()) {
+            bail!("Model pan exceeds the supported range");
+        }
+
+        self.pan_pixels = next_pan;
+        self.update_drawable_uniforms();
+        Ok(())
+    }
+
+    pub fn reset_view(&mut self) {
+        self.zoom = 1.0;
+        self.pan_pixels = [0.0, 0.0];
+        self.update_drawable_uniforms();
+    }
+
     fn update_drawable_uniforms(&self) {
         let Some(bounds) = self.model_bounds else {
             return;
         };
 
-        let scales = projection_scales(bounds, self.config.width, self.config.height);
+        let scales = projection_scales(bounds, self.config.width, self.config.height, self.zoom);
 
         for drawable in &self.drawables {
             let contents = uniform_bytes(
                 drawable.opacity,
                 !drawable.mask_indices.is_empty(),
                 scales,
+                pan_clip_offset(self.pan_pixels, self.config.width, self.config.height),
                 drawable.multiply_color,
                 drawable.screen_color,
             );
@@ -1473,13 +1518,14 @@ fn create_msaa_target(
     (Some(texture), Some(view))
 }
 
-fn projection_scales(bounds: [f32; 4], width: u32, height: u32) -> [f32; 2] {
+fn projection_scales(bounds: [f32; 4], width: u32, height: u32, zoom: f32) -> [f32; 2] {
     let viewport_width = width.max(1) as f32;
     let viewport_height = height.max(1) as f32;
     let model_width = (bounds[2] - bounds[0]).max(f32::EPSILON);
     let model_height = (bounds[3] - bounds[1]).max(f32::EPSILON);
     let pixels_per_model_unit = (viewport_width * MODEL_FIT_FRACTION / model_width)
-        .min(viewport_height * MODEL_FIT_FRACTION / model_height);
+        .min(viewport_height * MODEL_FIT_FRACTION / model_height)
+        * zoom;
 
     [
         pixels_per_model_unit * 2.0 / viewport_width,
@@ -1487,10 +1533,18 @@ fn projection_scales(bounds: [f32; 4], width: u32, height: u32) -> [f32; 2] {
     ]
 }
 
+fn pan_clip_offset(pan_pixels: [f32; 2], width: u32, height: u32) -> [f32; 2] {
+    [
+        pan_pixels[0] * 2.0 / width.max(1) as f32,
+        -pan_pixels[1] * 2.0 / height.max(1) as f32,
+    ]
+}
+
 fn uniform_bytes(
     opacity: f32,
     clipped: bool,
     scales: [f32; 2],
+    offset: [f32; 2],
     multiply_color: [f32; 4],
     screen_color: [f32; 4],
 ) -> Vec<u8> {
@@ -1499,6 +1553,10 @@ fn uniform_bytes(
         if clipped { 1.0 } else { 0.0 },
         scales[0],
         scales[1],
+        offset[0],
+        offset[1],
+        0.0,
+        0.0,
         multiply_color[0],
         multiply_color[1],
         multiply_color[2],
@@ -1546,7 +1604,7 @@ mod tests {
 
     #[test]
     fn projection_keeps_model_aspect_ratio_in_wide_viewport() {
-        let scales = projection_scales([-1.0, -2.0, 1.0, 2.0], 1280, 800);
+        let scales = projection_scales([-1.0, -2.0, 1.0, 2.0], 1280, 800, 1.0);
 
         assert!((scales[0] * 1280.0 - scales[1] * 800.0).abs() < f32::EPSILON);
         assert!((scales[1] * 2.0 * 800.0 - 640.0).abs() < f32::EPSILON);
@@ -1554,9 +1612,25 @@ mod tests {
 
     #[test]
     fn projection_keeps_model_aspect_ratio_in_portrait_viewport() {
-        let scales = projection_scales([-1.0, -2.0, 1.0, 2.0], 600, 900);
+        let scales = projection_scales([-1.0, -2.0, 1.0, 2.0], 600, 900, 1.0);
 
         assert!((scales[0] * 600.0 - scales[1] * 900.0).abs() < f32::EPSILON);
         assert!((scales[1] * 2.0 * 900.0 - 720.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn zoom_scales_model_projection() {
+        let bounds = [-1.0, -2.0, 1.0, 2.0];
+        let fit = projection_scales(bounds, 1280, 800, 1.0);
+        let zoomed = projection_scales(bounds, 1280, 800, 2.0);
+
+        assert!((zoomed[0] - fit[0] * 2.0).abs() < f32::EPSILON);
+        assert!((zoomed[1] - fit[1] * 2.0).abs() < f32::EPSILON);
+    }
+
+    #[test]
+    fn pan_pixels_translate_model_by_the_same_viewport_distance() {
+        assert_eq!(pan_clip_offset([40.0, 30.0], 800, 600), [0.1, -0.1]);
+        assert_eq!(pan_clip_offset([-40.0, -30.0], 800, 600), [-0.1, 0.1]);
     }
 }

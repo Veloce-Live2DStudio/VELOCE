@@ -7,16 +7,25 @@ use std::sync::{
     Arc,
     mpsc::{self, Receiver, Sender, SyncSender, TryRecvError, TrySendError},
 };
+use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use anyhow::{Context, Result, anyhow, bail};
+use mediapipe::{Category, FaceLandmarker, FaceLandmarkerResult, Image, ModelSource, Size};
+use nokhwa::{
+    Camera,
+    pixel_format::RgbFormat,
+    query,
+    utils::{ApiBackend, RequestedFormat, RequestedFormatType, Resolution},
+};
 use serde_json::Value;
+use sha2::{Digest, Sha256};
 use tracing::{error, info};
 use tracing_subscriber::EnvFilter;
 use winit::{
     application::ApplicationHandler,
     dpi::LogicalSize,
-    event::{ElementState, MouseButton, WindowEvent},
+    event::{ElementState, MouseButton, MouseScrollDelta, WindowEvent},
     event_loop::{ActiveEventLoop, ControlFlow, EventLoop},
     window::{Window, WindowId},
 };
@@ -28,11 +37,19 @@ const DRAG_STIFFNESS: f32 = 240.0;
 const DRAG_DAMPING: f32 = 32.0;
 const ROLL_STIFFNESS: f32 = 150.0;
 const ROLL_DAMPING: f32 = 24.0;
-const PHYSICS_STIFFNESS_BASE: f32 = 80.0;
-const PHYSICS_STIFFNESS_ACCELERATION: f32 = 10.0;
-const PHYSICS_DAMPING_BASE: f32 = 14.0;
-const PHYSICS_DAMPING_DELAY: f32 = 9.0;
-const PHYSICS_DAMPING_MOBILITY: f32 = 5.0;
+const PHYSICS_STIFFNESS_BASE: f32 = 72.0;
+const PHYSICS_STIFFNESS_ACCELERATION: f32 = 8.0;
+const PHYSICS_DAMPING_BASE: f32 = 7.0;
+const PHYSICS_DAMPING_DELAY: f32 = 5.0;
+const PHYSICS_DAMPING_MOBILITY: f32 = 2.0;
+const PHYSICS_INERTIA_SECONDS: f32 = 0.12;
+const PHYSICS_GRAVITY_STRENGTH: f32 = 0.08;
+const PHYSICS_MAX_SPEED: f32 = 4.0;
+const FACE_LANDMARKER_URL: &str = "https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/latest/face_landmarker.task";
+const FACE_LANDMARKER_SHA256: [u8; 32] = [
+    0x64, 0x18, 0x4e, 0x22, 0x9b, 0x26, 0x31, 0x07, 0xbc, 0x2b, 0x80, 0x4c, 0x66, 0x25, 0xdb, 0x13,
+    0x41, 0xff, 0x2b, 0xb7, 0x31, 0x87, 0x4b, 0x0b, 0xcc, 0x2f, 0xe6, 0x54, 0x4e, 0x0b, 0xc9, 0xff,
+];
 
 #[derive(Default)]
 struct Spring {
@@ -62,6 +79,14 @@ struct PhysicsInput {
     parameter_index: usize,
     weight: f32,
     reflect: bool,
+    normalization: PhysicsRange,
+}
+
+#[derive(Clone, Copy)]
+struct PhysicsRange {
+    minimum: f32,
+    default_value: f32,
+    maximum: f32,
 }
 
 struct PhysicsOutput {
@@ -69,8 +94,11 @@ struct PhysicsOutput {
     inputs: Vec<PhysicsInput>,
     scale: f32,
     weight: f32,
+    reflect: bool,
+    gravity: f32,
     stiffness: f32,
     damping: f32,
+    previous_input: Option<f32>,
     spring: Spring,
 }
 
@@ -106,10 +134,21 @@ impl SecondaryPhysics {
             .get("PhysicsSettings")
             .and_then(Value::as_array)
             .context("Physics file has no PhysicsSettings array")?;
+        let gravity_x = physics_force_component(json, "X", 0.0)?;
+        let gravity_y = physics_force_component(json, "Y", -1.0)?;
 
         let mut physics = Self::default();
 
         for setting in settings {
+            let normalization = setting.get("Normalization");
+            let position_range = normalization
+                .map(|value| physics_range(value, "Position"))
+                .transpose()?
+                .flatten();
+            let angle_range = normalization
+                .map(|value| physics_range(value, "Angle"))
+                .transpose()?
+                .flatten();
             let inputs = setting
                 .get("Input")
                 .and_then(Value::as_array)
@@ -126,6 +165,17 @@ impl SecondaryPhysics {
                         info!("Ignoring physics input for missing model parameter {id}");
                         return Ok(None);
                     };
+                    let input_type = input.get("Type").and_then(Value::as_str).unwrap_or("Angle");
+                    let parameter_range = PhysicsRange {
+                        minimum: parameter.minimum,
+                        default_value: parameter.default_value,
+                        maximum: parameter.maximum,
+                    };
+                    let normalization = match input_type {
+                        "X" | "Y" => position_range.unwrap_or(parameter_range),
+                        "Angle" => angle_range.unwrap_or(parameter_range),
+                        _ => bail!("Physics input has an unsupported Type {input_type}"),
+                    };
                     Ok(Some(PhysicsInput {
                         parameter_index: parameter.index,
                         weight: input
@@ -137,6 +187,7 @@ impl SecondaryPhysics {
                             .get("Reflect")
                             .and_then(Value::as_bool)
                             .context("Physics input has an invalid Reflect")?,
+                        normalization,
                     }))
                 })
                 .collect::<Result<Vec<_>>>()?
@@ -178,6 +229,27 @@ impl SecondaryPhysics {
                 let delay = physics_number(vertex, "Delay")?;
                 let mobility = physics_number(vertex, "Mobility")?;
                 let acceleration = physics_number(vertex, "Acceleration")?;
+                let output_type = output
+                    .get("Type")
+                    .and_then(Value::as_str)
+                    .unwrap_or("Angle");
+                let mut gravity = match output_type {
+                    "X" => gravity_x,
+                    "Y" | "Angle" => gravity_y,
+                    _ => bail!("Physics output has an unsupported Type {output_type}"),
+                };
+                let reflect = output
+                    .get("Reflect")
+                    .map(|value| {
+                        value
+                            .as_bool()
+                            .context("Physics output has an invalid Reflect")
+                    })
+                    .transpose()?
+                    .unwrap_or(false);
+                if reflect {
+                    gravity = -gravity;
+                }
 
                 physics.outputs.push(PhysicsOutput {
                     parameter_index: parameter.index,
@@ -187,15 +259,19 @@ impl SecondaryPhysics {
                             parameter_index: input.parameter_index,
                             weight: input.weight,
                             reflect: input.reflect,
+                            normalization: input.normalization,
                         })
                         .collect(),
                     scale: physics_number(output, "Scale")?,
                     weight: physics_number(output, "Weight")? / 100.0,
+                    reflect,
+                    gravity,
                     stiffness: PHYSICS_STIFFNESS_BASE
                         + acceleration.clamp(0.0, 10.0) * PHYSICS_STIFFNESS_ACCELERATION,
                     damping: PHYSICS_DAMPING_BASE
                         + delay.clamp(0.0, 1.0) * PHYSICS_DAMPING_DELAY
                         + (1.0 - mobility.clamp(0.0, 1.0)) * PHYSICS_DAMPING_MOBILITY,
+                    previous_input: None,
                     spring: Spring::default(),
                 });
             }
@@ -233,17 +309,9 @@ impl SecondaryPhysics {
             let mut total_weight = 0.0;
 
             for input in &output.inputs {
-                let parameter = parameters
-                    .get(input.parameter_index)
-                    .context("Physics input parameter index is invalid")?;
-                let range = (parameter.maximum - parameter.minimum) * 0.5;
-                if range <= f32::EPSILON {
-                    continue;
-                }
-
                 let value = input_values[input.parameter_index]
                     .context("Physics input value was not sampled")?;
-                let mut value = (value - parameter.default_value) / range;
+                let mut value = normalize_physics_input(value, input.normalization);
                 if input.reflect {
                     value = -value;
                 }
@@ -252,28 +320,107 @@ impl SecondaryPhysics {
                 total_weight += weight.abs();
             }
 
-            let target = if total_weight > f32::EPSILON {
+            let mut input = if total_weight > f32::EPSILON {
                 (weighted_input / total_weight) * output.scale
             } else {
                 0.0
             };
-            output
-                .spring
-                .advance(target, delta_time, output.stiffness, output.damping);
+            if output.reflect {
+                input = -input;
+            }
+            advance_physics_spring(
+                &mut output.spring,
+                input,
+                &mut output.previous_input,
+                output.gravity,
+                output.scale,
+                delta_time,
+                output.stiffness,
+                output.damping,
+            );
 
             let parameter = parameters
                 .get(output.parameter_index)
                 .context("Physics output parameter index is invalid")?;
-            let range = (parameter.maximum - parameter.minimum) * 0.5;
-            let value = parameter.default_value + output.spring.position * range * output.weight;
-            model.set_parameter_value(
-                output.parameter_index,
-                value.clamp(parameter.minimum, parameter.maximum),
-            )?;
+            let value = physics_output_value(parameter, output.spring.position, output.weight);
+            model.set_parameter_value(output.parameter_index, value)?;
         }
 
         Ok(())
     }
+}
+
+fn physics_force_component(json: &Value, channel: &str, fallback: f32) -> Result<f32> {
+    let Some(value) = json
+        .pointer("/Meta/EffectiveForces/Gravity")
+        .and_then(|gravity| gravity.get(channel))
+    else {
+        return Ok(fallback);
+    };
+    let value = value
+        .as_f64()
+        .with_context(|| format!("Physics gravity component {channel} is invalid"))?
+        as f32;
+    if !value.is_finite() {
+        bail!("Physics gravity component {channel} is not finite");
+    }
+    Ok(value.clamp(-1.0, 1.0))
+}
+
+fn advance_physics_spring(
+    spring: &mut Spring,
+    input: f32,
+    previous_input: &mut Option<f32>,
+    gravity: f32,
+    scale: f32,
+    delta_time: f32,
+    stiffness: f32,
+    damping: f32,
+) {
+    let previous = previous_input.replace(input).unwrap_or(input);
+    let delta_time = delta_time.clamp(1.0 / 240.0, 0.05);
+    let input_velocity = (input - previous) / delta_time;
+    let velocity_kick =
+        (input_velocity * PHYSICS_INERTIA_SECONDS).clamp(-PHYSICS_MAX_SPEED, PHYSICS_MAX_SPEED);
+    spring.velocity =
+        (spring.velocity - velocity_kick).clamp(-PHYSICS_MAX_SPEED, PHYSICS_MAX_SPEED);
+    let gravity_target =
+        (gravity * PHYSICS_GRAVITY_STRENGTH * scale).clamp(-scale.abs(), scale.abs());
+    spring.advance(gravity_target, delta_time, stiffness, damping);
+}
+
+fn physics_range(normalization: &Value, channel: &str) -> Result<Option<PhysicsRange>> {
+    let Some(range) = normalization.get(channel) else {
+        return Ok(None);
+    };
+
+    let parsed = PhysicsRange {
+        minimum: physics_number(range, "Minimum")?,
+        default_value: physics_number(range, "Default")?,
+        maximum: physics_number(range, "Maximum")?,
+    };
+    if parsed.minimum >= parsed.default_value || parsed.default_value >= parsed.maximum {
+        bail!("Physics {channel} normalization range is invalid");
+    }
+
+    Ok(Some(parsed))
+}
+
+fn normalize_physics_input(value: f32, range: PhysicsRange) -> f32 {
+    let span = if value >= range.default_value {
+        range.maximum - range.default_value
+    } else {
+        range.default_value - range.minimum
+    };
+    if span <= f32::EPSILON {
+        return 0.0;
+    }
+
+    ((value - range.default_value) / span).clamp(-1.0, 1.0)
+}
+
+fn physics_output_value(parameter: &CubismParameter, output: f32, weight: f32) -> f32 {
+    (parameter.default_value + output * weight).clamp(parameter.minimum, parameter.maximum)
 }
 
 struct ModelInstance {
@@ -303,6 +450,8 @@ enum ModelWorkerCommand {
     Update {
         dragging: bool,
         pointer_position: Option<(f64, f64)>,
+        face_tracking: bool,
+        face_motion: Option<FaceMotion>,
         window_size: (u32, u32),
         delta_time: f32,
     },
@@ -324,9 +473,306 @@ enum ModelWorkerMessage {
 
 #[derive(Default)]
 struct TrackingMotion {
+    // Head and body follow the active input through separate spring responses.
     horizontal: Spring,
     vertical: Spring,
+    body_horizontal: Spring,
+    body_vertical: Spring,
     roll: Spring,
+}
+
+#[derive(Clone, Copy, Default)]
+struct FacePose {
+    x: f32,
+    y: f32,
+    yaw: f32,
+    pitch: f32,
+    roll: f32,
+    mouth_open: f32,
+    eye_blink_left: f32,
+    eye_blink_right: f32,
+}
+
+#[derive(Clone, Copy, Default)]
+struct FaceMotion {
+    x: f32,
+    y: f32,
+    yaw: f32,
+    pitch: f32,
+    roll: f32,
+    mouth_open: f32,
+    eye_blink_left: f32,
+    eye_blink_right: f32,
+}
+
+enum FaceTrackingCommand {
+    Stop,
+}
+
+enum FaceTrackingMessage {
+    Status(String),
+    Pose(FacePose),
+    Lost,
+    Failed(String),
+    Stopped,
+}
+
+struct FaceTrackingWorker {
+    commands: Sender<FaceTrackingCommand>,
+    messages: Receiver<FaceTrackingMessage>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl FaceTrackingWorker {
+    fn start() -> Result<Self> {
+        let (command_sender, command_receiver) = mpsc::channel();
+        let (message_sender, message_receiver) = mpsc::channel();
+        let worker = thread::Builder::new()
+            .name("veloce-face-tracking".to_owned())
+            .spawn(move || {
+                if let Err(error) = run_face_tracking(&command_receiver, &message_sender) {
+                    let _ = message_sender.send(FaceTrackingMessage::Failed(format!("{error:#}")));
+                }
+                let _ = message_sender.send(FaceTrackingMessage::Stopped);
+            })
+            .context("Could not start face-tracking worker")?;
+
+        Ok(Self {
+            commands: command_sender,
+            messages: message_receiver,
+            thread: Some(worker),
+        })
+    }
+
+    fn stop(&self) {
+        let _ = self.commands.send(FaceTrackingCommand::Stop);
+    }
+
+    fn join(&mut self) -> thread::Result<()> {
+        self.thread.take().map(JoinHandle::join).unwrap_or(Ok(()))
+    }
+}
+
+impl Drop for FaceTrackingWorker {
+    fn drop(&mut self) {
+        self.stop();
+        let _ = self.join();
+    }
+}
+
+fn run_face_tracking(
+    commands: &Receiver<FaceTrackingCommand>,
+    messages: &Sender<FaceTrackingMessage>,
+) -> Result<()> {
+    messages
+        .send(FaceTrackingMessage::Status(
+            "Preparando el modelo facial local...".to_owned(),
+        ))
+        .context("Face-tracking UI has closed")?;
+    let model_path = ensure_face_landmarker_model()?;
+    if matches!(
+        commands.try_recv(),
+        Ok(FaceTrackingCommand::Stop) | Err(TryRecvError::Disconnected)
+    ) {
+        return Ok(());
+    }
+
+    let mut landmarker = FaceLandmarker::builder(ModelSource::path(model_path))
+        .num_faces(std::num::NonZeroU32::new(1).context("Invalid face count")?)
+        .output_blendshapes(true)
+        .output_transformation_matrixes(true)
+        .build()
+        .context("Could not initialize the local MediaPipe face landmarker")?;
+
+    let cameras = query(ApiBackend::MediaFoundation).context("Could not list Windows cameras")?;
+    let camera_info = cameras.first().context("No Windows camera is available")?;
+    let camera_name = camera_info.human_name();
+    let mut camera = Camera::new(
+        camera_info.index().clone(),
+        RequestedFormat::new::<RgbFormat>(RequestedFormatType::HighestResolution(Resolution::new(
+            640, 480,
+        ))),
+    )
+    .context("Could not open the selected camera")?;
+    camera
+        .open_stream()
+        .context("Could not start the camera stream")?;
+
+    messages
+        .send(FaceTrackingMessage::Status(format!(
+            "Cámara activa: {camera_name}"
+        )))
+        .context("Face-tracking UI has closed")?;
+    let mut face_was_detected = false;
+
+    loop {
+        match commands.try_recv() {
+            Ok(FaceTrackingCommand::Stop) | Err(TryRecvError::Disconnected) => {
+                camera
+                    .stop_stream()
+                    .context("Could not stop the camera stream")?;
+                break;
+            }
+            Err(TryRecvError::Empty) => {}
+        }
+
+        let frame = camera.frame().context("Could not read a camera frame")?;
+        let rgb = frame
+            .decode_image::<RgbFormat>()
+            .context("Could not decode a camera frame as RGB")?;
+        let image = Image::from_rgb(
+            Size {
+                width: rgb.width(),
+                height: rgb.height(),
+            },
+            rgb.as_raw(),
+        )
+        .context("Could not prepare a camera frame for face tracking")?;
+        match face_pose_from_result(&landmarker.detect(&image)?)? {
+            Some(pose) => {
+                messages
+                    .send(FaceTrackingMessage::Pose(pose))
+                    .context("Face-tracking UI has closed")?;
+                face_was_detected = true;
+            }
+            None if face_was_detected => {
+                messages
+                    .send(FaceTrackingMessage::Lost)
+                    .context("Face-tracking UI has closed")?;
+                face_was_detected = false;
+            }
+            None => {}
+        }
+    }
+
+    Ok(())
+}
+
+fn ensure_face_landmarker_model() -> Result<PathBuf> {
+    let directory = app_data_directory()?.join("face-tracking");
+    fs::create_dir_all(&directory)
+        .with_context(|| format!("Could not create {}", directory.display()))?;
+    let path = directory.join("face_landmarker.task");
+
+    match fs::read(&path) {
+        Ok(model) => {
+            verify_face_landmarker_model(&model)
+                .with_context(|| format!("Invalid face model {}", path.display()))?;
+            return Ok(path);
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(error).with_context(|| format!("Could not read {}", path.display()));
+        }
+    }
+
+    info!("Downloading the official MediaPipe face landmarker model");
+    let response = ureq::get(FACE_LANDMARKER_URL)
+        .call()
+        .context("Could not download the face-landmarker model")?;
+    let model = response
+        .into_body()
+        .with_config()
+        .limit(16 * 1024 * 1024)
+        .read_to_vec()
+        .context("Could not read the face-landmarker model download")?;
+    verify_face_landmarker_model(&model)?;
+
+    let temporary_path = path.with_extension("task.tmp");
+    fs::write(&temporary_path, model)
+        .with_context(|| format!("Could not write {}", temporary_path.display()))?;
+    fs::rename(&temporary_path, &path)
+        .with_context(|| format!("Could not finalize {}", path.display()))?;
+    Ok(path)
+}
+
+fn verify_face_landmarker_model(model: &[u8]) -> Result<()> {
+    let actual: [u8; 32] = Sha256::digest(model).into();
+    if actual != FACE_LANDMARKER_SHA256 {
+        bail!("Face-landmarker model checksum does not match the pinned official model");
+    }
+    Ok(())
+}
+
+fn face_pose_from_result(result: &FaceLandmarkerResult) -> Result<Option<FacePose>> {
+    let Some(landmarks) = result.landmarks.first() else {
+        return Ok(None);
+    };
+    let nose = landmarks
+        .get(1)
+        .context("Face landmarker returned no nose landmark")?
+        .point;
+    let matrix = result
+        .transformation_matrixes
+        .first()
+        .context("Face landmarker returned no head transform")?;
+    let blendshapes = result
+        .blendshapes
+        .first()
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+
+    let yaw = matrix.get(0, 2).atan2(matrix.get(2, 2));
+    let pitch =
+        (-matrix.get(1, 2)).atan2((matrix.get(1, 0).powi(2) + matrix.get(1, 1).powi(2)).sqrt());
+    let roll = matrix.get(1, 0).atan2(matrix.get(1, 1));
+    let pose = FacePose {
+        x: (nose.x() - 0.5) * 2.0,
+        y: (0.5 - nose.y()) * 2.0,
+        yaw,
+        pitch,
+        roll,
+        mouth_open: normalized_mouth_open(blendshape_score(blendshapes, "jawOpen")),
+        eye_blink_left: blendshape_score(blendshapes, "eyeBlinkLeft"),
+        eye_blink_right: blendshape_score(blendshapes, "eyeBlinkRight"),
+    };
+    if [
+        pose.x,
+        pose.y,
+        pose.yaw,
+        pose.pitch,
+        pose.roll,
+        pose.mouth_open,
+        pose.eye_blink_left,
+        pose.eye_blink_right,
+    ]
+    .iter()
+    .any(|value| !value.is_finite())
+    {
+        bail!("Face landmarker produced a non-finite pose");
+    }
+
+    Ok(Some(pose))
+}
+
+fn blendshape_score(blendshapes: &[Category], name: &str) -> f32 {
+    blendshapes
+        .iter()
+        .find(|category| category.category_name.as_deref() == Some(name))
+        .map(|category| category.score.get().clamp(0.0, 1.0))
+        .unwrap_or(0.0)
+}
+
+fn normalized_mouth_open(score: f32) -> f32 {
+    ((score - 0.08) / 0.42).clamp(0.0, 1.0)
+}
+
+fn face_motion_from_pose(pose: FacePose, center: FacePose, sensitivity: f32) -> FaceMotion {
+    let sensitivity = sensitivity.clamp(0.25, 2.0);
+    FaceMotion {
+        x: ((pose.x - center.x) * 1.6 * sensitivity).clamp(-1.0, 1.0),
+        y: ((pose.y - center.y) * 1.6 * sensitivity).clamp(-1.0, 1.0),
+        yaw: (-wrap_angle(pose.yaw - center.yaw) / 0.7 * sensitivity).clamp(-1.0, 1.0),
+        pitch: (-wrap_angle(pose.pitch - center.pitch) / 0.6 * sensitivity).clamp(-1.0, 1.0),
+        roll: (wrap_angle(pose.roll - center.roll) / 0.55 * sensitivity).clamp(-1.0, 1.0),
+        mouth_open: pose.mouth_open.clamp(0.0, 1.0),
+        eye_blink_left: pose.eye_blink_left.clamp(0.0, 1.0),
+        eye_blink_right: pose.eye_blink_right.clamp(0.0, 1.0),
+    }
+}
+
+fn wrap_angle(angle: f32) -> f32 {
+    (angle + std::f32::consts::PI).rem_euclid(std::f32::consts::TAU) - std::f32::consts::PI
 }
 
 #[derive(Default)]
@@ -339,6 +785,12 @@ struct VeloceApp {
     pending_model_path: Option<PathBuf>,
     pointer_position: Option<(f64, f64)>,
     dragging: bool,
+    face_tracking_enabled: bool,
+    face_tracking_status: String,
+    face_tracking_pose: Option<FacePose>,
+    face_tracking_center: Option<FacePose>,
+    face_tracking_sensitivity: f32,
+    face_tracking_worker: Option<FaceTrackingWorker>,
     last_frame: Option<Instant>,
     egui_context: Option<egui::Context>,
     egui_state: Option<egui_winit::State>,
@@ -470,6 +922,115 @@ impl ModelCatalog {
 }
 
 impl VeloceApp {
+    fn set_face_tracking_enabled(&mut self, enabled: bool) {
+        if enabled {
+            if self.face_tracking_worker.is_some() {
+                return;
+            }
+
+            match FaceTrackingWorker::start() {
+                Ok(worker) => {
+                    self.face_tracking_worker = Some(worker);
+                    self.face_tracking_enabled = true;
+                    self.face_tracking_pose = None;
+                    self.face_tracking_center = None;
+                    self.face_tracking_status = "Iniciando seguimiento facial...".to_owned();
+                    self.last_error = None;
+                }
+                Err(error) => {
+                    error!("Could not start face tracking: {error:#}");
+                    self.face_tracking_status = format!("Error: {error:#}");
+                    self.last_error =
+                        Some(format!("No se pudo iniciar el face tracking: {error:#}"));
+                }
+            }
+        } else {
+            self.face_tracking_enabled = false;
+            self.face_tracking_pose = None;
+            self.face_tracking_status = "Seguimiento desactivado".to_owned();
+            if let Some(worker) = &self.face_tracking_worker {
+                worker.stop();
+            }
+        }
+    }
+
+    fn poll_face_tracking(&mut self) {
+        let mut stopped = false;
+        if let Some(worker) = &self.face_tracking_worker {
+            loop {
+                match worker.messages.try_recv() {
+                    Ok(FaceTrackingMessage::Status(status)) if self.face_tracking_enabled => {
+                        self.face_tracking_status = status;
+                    }
+                    Ok(FaceTrackingMessage::Status(_)) => {}
+                    Ok(FaceTrackingMessage::Pose(pose)) if self.face_tracking_enabled => {
+                        if self.face_tracking_center.is_none() {
+                            self.face_tracking_center = Some(pose);
+                        }
+                        self.face_tracking_pose = Some(pose);
+                        self.face_tracking_status = "Rostro detectado".to_owned();
+                    }
+                    Ok(FaceTrackingMessage::Pose(_)) => {}
+                    Ok(FaceTrackingMessage::Lost) => {
+                        self.face_tracking_pose = None;
+                        if self.face_tracking_enabled {
+                            self.face_tracking_status = "Buscando rostro...".to_owned();
+                        }
+                    }
+                    Ok(FaceTrackingMessage::Failed(message)) => {
+                        error!("Face tracking failed: {message}");
+                        self.face_tracking_enabled = false;
+                        self.face_tracking_pose = None;
+                        self.face_tracking_status = format!("Error: {message}");
+                        self.last_error = Some(format!("Falló el face tracking: {message}"));
+                    }
+                    Ok(FaceTrackingMessage::Stopped) => {
+                        stopped = true;
+                        break;
+                    }
+                    Err(TryRecvError::Disconnected) => {
+                        stopped = true;
+                        break;
+                    }
+                    Err(TryRecvError::Empty) => break,
+                }
+            }
+        }
+
+        if stopped
+            && let Some(mut worker) = self.face_tracking_worker.take()
+            && worker.join().is_err()
+        {
+            error!("Face-tracking worker panicked");
+            self.face_tracking_enabled = false;
+            self.face_tracking_status = "El worker de cámara se cerró inesperadamente.".to_owned();
+            self.last_error = Some(self.face_tracking_status.clone());
+        }
+    }
+
+    fn calibrate_face_tracking(&mut self) {
+        if let Some(pose) = self.face_tracking_pose {
+            self.face_tracking_center = Some(pose);
+            self.face_tracking_status = "Centro facial calibrado".to_owned();
+        }
+    }
+
+    fn adjust_model_zoom(&mut self, steps: f32) {
+        if let Some(renderer) = &mut self.renderer {
+            let zoom = renderer.zoom() * 1.12_f32.powf(steps);
+            if let Err(error) = renderer.set_zoom(zoom) {
+                error!("Could not change model zoom: {error:#}");
+                self.last_error = Some(format!("No se pudo cambiar el zoom: {error:#}"));
+            }
+        }
+    }
+
+    fn reset_model_zoom(&mut self) {
+        if let Some(renderer) = &mut self.renderer {
+            renderer.reset_view();
+        }
+    }
+
     fn open_model_path(&mut self, path: PathBuf) {
         if path.is_dir() {
             let result = self
@@ -576,7 +1137,8 @@ impl VeloceApp {
                             .context("Renderer is not initialized")
                             .and_then(|renderer| {
                                 renderer.upload_textures(&decoded_textures)?;
-                                renderer.upload_drawables(&drawables)
+                                renderer.upload_drawables(&drawables)?;
+                                renderer.set_zoom(1.0)
                             });
                         match upload_result {
                             Ok(()) => {
@@ -676,8 +1238,20 @@ impl VeloceApp {
         };
 
         match worker.commands.try_send(ModelWorkerCommand::Update {
-            dragging: self.dragging,
+            dragging: self.dragging
+                && !self.face_tracking_enabled
+                && self
+                    .renderer
+                    .as_ref()
+                    .map(|renderer| renderer.zoom() <= 1.0)
+                    .unwrap_or(true),
             pointer_position,
+            face_tracking: self.face_tracking_enabled,
+            face_motion: self.face_tracking_pose.zip(self.face_tracking_center).map(
+                |(pose, center)| {
+                    face_motion_from_pose(pose, center, self.face_tracking_sensitivity)
+                },
+            ),
             window_size,
             delta_time,
         }) {
@@ -1089,6 +1663,8 @@ impl ModelWorker {
                 while let Ok(ModelWorkerCommand::Update {
                     dragging,
                     pointer_position,
+                    face_tracking,
+                    face_motion,
                     window_size,
                     delta_time,
                 }) = command_receiver.recv()
@@ -1098,6 +1674,8 @@ impl ModelWorker {
                         &mut tracking,
                         dragging,
                         pointer_position,
+                        face_tracking,
+                        face_motion,
                         winit::dpi::PhysicalSize::new(window_size.0, window_size.1),
                         animation_started.elapsed().as_secs_f32(),
                         delta_time,
@@ -1182,6 +1760,8 @@ fn update_live_model(
     tracking: &mut TrackingMotion,
     dragging: bool,
     pointer_position: Option<(f64, f64)>,
+    face_tracking: bool,
+    face_motion: Option<FaceMotion>,
     window_size: winit::dpi::PhysicalSize<u32>,
     elapsed: f32,
     delta_time: f32,
@@ -1192,8 +1772,35 @@ fn update_live_model(
     ));
     let pointer_x = ((pointer.0 / f64::from(window_size.width.max(1)) - 0.5) * 2.0) as f32;
     let pointer_y = -((pointer.1 / f64::from(window_size.height.max(1)) - 0.5) * 2.0) as f32;
-    let target_x = if dragging { pointer_x * 0.55 } else { 0.0 };
-    let target_y = if dragging { pointer_y * 0.4 } else { 0.0 };
+    let face = face_motion.unwrap_or_default();
+    let target_x = if face_tracking {
+        (face.yaw * 0.85 + face.x * 0.3).clamp(-1.0, 1.0)
+    } else if dragging {
+        pointer_x * 0.55
+    } else {
+        0.0
+    };
+    let target_y = if face_tracking {
+        (face.pitch * 0.85 + face.y * 0.3).clamp(-1.0, 1.0)
+    } else if dragging {
+        pointer_y * 0.7
+    } else {
+        0.0
+    };
+    let body_target_x = if face_tracking {
+        face.x * 0.18
+    } else if dragging {
+        pointer_x * 0.18
+    } else {
+        0.0
+    };
+    let body_target_y = if face_tracking {
+        face.y * 0.12
+    } else if dragging {
+        pointer_y * 0.12
+    } else {
+        0.0
+    };
 
     tracking
         .horizontal
@@ -1201,8 +1808,18 @@ fn update_live_model(
     tracking
         .vertical
         .advance(target_y, delta_time, DRAG_STIFFNESS, DRAG_DAMPING);
+    tracking
+        .body_horizontal
+        .advance(body_target_x, delta_time, 60.0, 18.0);
+    tracking
+        .body_vertical
+        .advance(body_target_y, delta_time, 55.0, 17.0);
     tracking.roll.advance(
-        tracking.horizontal.position * 0.4,
+        if face_tracking {
+            face.roll * 0.7
+        } else {
+            tracking.horizontal.position * 0.32 + tracking.body_horizontal.velocity * 0.002
+        },
         delta_time,
         ROLL_STIFFNESS,
         ROLL_DAMPING,
@@ -1234,31 +1851,43 @@ fn update_live_model(
         &mut instance.model,
         &instance.parameters,
         "ParamBodyAngleX",
-        horizontal * 0.72,
+        tracking.body_horizontal.position.clamp(-1.0, 1.0) * 0.72,
     )?;
     set_normalized_parameter(
         &mut instance.model,
         &instance.parameters,
         "ParamBodyAngleY",
-        vertical * 0.45,
+        tracking.body_vertical.position.clamp(-1.0, 1.0) * 0.45,
     )?;
     set_normalized_parameter(
         &mut instance.model,
         &instance.parameters,
         "ParamBodyAngleZ",
-        roll * 0.6,
+        roll * 0.6 + tracking.body_horizontal.velocity.clamp(-2.0, 2.0) * 0.015,
     )?;
     set_normalized_parameter(
         &mut instance.model,
         &instance.parameters,
         "ParamEyeBallX",
-        pointer_x * 0.35,
+        if face_tracking {
+            face.yaw * 0.18 + face.x * 0.12
+        } else if dragging {
+            pointer_x * 0.35
+        } else {
+            0.0
+        },
     )?;
     set_normalized_parameter(
         &mut instance.model,
         &instance.parameters,
         "ParamEyeBallY",
-        pointer_y * 0.35,
+        if face_tracking {
+            face.pitch * 0.18 + face.y * 0.12
+        } else if dragging {
+            pointer_y * 0.35
+        } else {
+            0.0
+        },
     )?;
 
     let breath = (elapsed * 1.2).sin() * 0.5 + 0.5;
@@ -1272,22 +1901,38 @@ fn update_live_model(
     }
 
     let blink_phase = elapsed % 4.7;
-    let blink = if blink_phase < 0.12 {
+    let automatic_blink = if blink_phase < 0.12 {
         (blink_phase / 0.12 * std::f32::consts::PI).sin()
     } else {
         0.0
     };
 
-    for id in ["ParamEyeLOpen", "ParamEyeROpen"] {
+    for (id, face_blink) in [
+        ("ParamEyeLOpen", face.eye_blink_left),
+        ("ParamEyeROpen", face.eye_blink_right),
+    ] {
         if let Some(parameter) = instance
             .parameters
             .iter()
             .find(|parameter| parameter.id == id)
         {
+            let face_blink = if face_tracking { face_blink } else { 0.0 };
+            let blink = automatic_blink.max(face_blink);
             let value =
                 parameter.default_value + (parameter.minimum - parameter.default_value) * blink;
             instance.model.set_parameter_value(parameter.index, value)?;
         }
+    }
+
+    if let Some(parameter) = instance
+        .parameters
+        .iter()
+        .find(|parameter| parameter.id == "ParamMouthOpenY")
+    {
+        let mouth_open = if face_tracking { face.mouth_open } else { 0.0 };
+        let value =
+            parameter.default_value + mouth_open * (parameter.maximum - parameter.default_value);
+        instance.model.set_parameter_value(parameter.index, value)?;
     }
 
     instance
@@ -1295,7 +1940,11 @@ fn update_live_model(
         .apply(&mut instance.model, &instance.parameters, delta_time)?;
     instance.model.update()?;
 
-    Ok([horizontal, vertical])
+    Ok(if face_tracking {
+        [face.x, face.y]
+    } else {
+        [horizontal, vertical]
+    })
 }
 
 impl ApplicationHandler for VeloceApp {
@@ -1407,7 +2056,33 @@ impl ApplicationHandler for VeloceApp {
             }
 
             WindowEvent::CursorMoved { position, .. } => {
+                if self.dragging
+                    && self
+                        .renderer
+                        .as_ref()
+                        .is_some_and(|renderer| renderer.zoom() > 1.0)
+                    && let Some(previous) = self.pointer_position
+                    && let Some(renderer) = &mut self.renderer
+                    && let Err(error) = renderer.pan_by_pixels([
+                        (position.x - previous.0) as f32,
+                        (position.y - previous.1) as f32,
+                    ])
+                {
+                    error!("Could not pan zoomed model: {error:#}");
+                    self.last_error = Some(format!("No se pudo desplazar el modelo: {error:#}"));
+                }
                 self.pointer_position = Some((position.x, position.y));
+            }
+
+            WindowEvent::MouseWheel { delta, .. } if !ui_event_consumed => {
+                let steps = match delta {
+                    MouseScrollDelta::LineDelta(_, vertical) => vertical,
+                    MouseScrollDelta::PixelDelta(position) => (position.y / 100.0) as f32,
+                };
+                if steps != 0.0 {
+                    self.adjust_model_zoom(steps);
+                    window.request_redraw();
+                }
             }
 
             WindowEvent::DroppedFile(path) => {
@@ -1437,6 +2112,7 @@ impl ApplicationHandler for VeloceApp {
                 self.poll_model_catalog();
                 self.poll_model_loading();
                 self.poll_model_frame();
+                self.poll_face_tracking();
                 let model_name = self
                     .model
                     .as_ref()
@@ -1450,11 +2126,21 @@ impl ApplicationHandler for VeloceApp {
                 let last_error = self.last_error.clone();
                 let dragging = self.dragging;
                 let measured_fps = self.measured_fps;
+                let face_tracking_enabled = self.face_tracking_enabled;
+                let face_tracking_status = self.face_tracking_status.clone();
+                let face_detected = self.face_tracking_pose.is_some();
+                let mut selected_face_sensitivity = self.face_tracking_sensitivity;
                 let mut selected_fps = self.target_fps;
+                let zoom = self.renderer.as_ref().map(Renderer::zoom).unwrap_or(1.0);
+                let panning = dragging && zoom > 1.0;
+                let mut zoom_steps = 0.0f32;
+                let mut reset_zoom = false;
                 let mut choose_model = false;
                 let mut choose_model_directory = false;
                 let mut reveal_model_library = false;
                 let mut selected_model_path = None;
+                let mut requested_face_tracking = None;
+                let mut calibrate_face = false;
                 let model_choices = self
                     .model_catalog
                     .as_ref()
@@ -1534,10 +2220,14 @@ impl ApplicationHandler for VeloceApp {
                                 );
                             }
                             ui.separator();
-                            ui.label(if dragging {
+                            ui.label(if panning {
+                                "Arrastrando: desplaza la vista"
+                            } else if face_tracking_enabled {
+                                "Seguimiento facial activo"
+                            } else if dragging {
                                 "Arrastrando: mueve el cuerpo"
                             } else {
-                                "Haz clic y arrastra el modelo"
+                                "Haz clic y arrastra el modelo; con zoom, desplaza la vista"
                             });
                             egui::ComboBox::from_id_salt("fps-limit")
                                 .selected_text(format!("{selected_fps} FPS"))
@@ -1551,12 +2241,79 @@ impl ApplicationHandler for VeloceApp {
                                     }
                                 });
                             ui.label(format!("{measured_fps:.0} FPS"));
+                            ui.separator();
+                            if ui.small_button("-").on_hover_text("Alejar").clicked() {
+                                zoom_steps = -1.0;
+                            }
+                            ui.label(format!("Zoom: {:.0}%", zoom * 100.0));
+                            if ui.small_button("+").on_hover_text("Acercar").clicked() {
+                                zoom_steps = 1.0;
+                            }
+                            if ui
+                                .button("Ajustar")
+                                .on_hover_text("Restablecer zoom")
+                                .clicked()
+                            {
+                                reset_zoom = true;
+                            }
                         });
 
                         if let Some(error) = &last_error {
                             ui.colored_label(egui::Color32::LIGHT_RED, error);
                         }
                     });
+
+                    egui::SidePanel::left("face-tracking-panel")
+                        .resizable(false)
+                        .default_width(230.0)
+                        .show(context, |ui| {
+                            ui.heading("Movimiento");
+                            ui.label("Seguimiento facial");
+                            ui.separator();
+
+                            let mut enabled = face_tracking_enabled;
+                            if ui
+                                .checkbox(&mut enabled, "Activar face tracking")
+                                .changed()
+                            {
+                                requested_face_tracking = Some(enabled);
+                            }
+
+                            ui.horizontal(|ui| {
+                                let status_color = if face_tracking_enabled && face_detected {
+                                    egui::Color32::LIGHT_GREEN
+                                } else if face_tracking_enabled {
+                                    egui::Color32::YELLOW
+                                } else {
+                                    egui::Color32::GRAY
+                                };
+                                ui.colored_label(status_color, "●");
+                                ui.label(&face_tracking_status);
+                            });
+
+                            if ui
+                                .add_enabled(face_detected, egui::Button::new("Calibrar al centro"))
+                                .clicked()
+                            {
+                                calibrate_face = true;
+                            }
+
+                            ui.add(
+                                egui::Slider::new(&mut selected_face_sensitivity, 0.25..=2.0)
+                                    .text("Sensibilidad"),
+                            );
+
+                            ui.separator();
+                            ui.label(
+                                "La cámara y el análisis facial funcionan localmente. Las imágenes no se guardan ni se envían.",
+                            );
+                            ui.small(
+                                "La primera activación descarga el runtime y el modelo facial.",
+                            );
+                            ui.small(
+                                "Sin seguimiento facial, puedes arrastrar el modelo con el ratón.",
+                            );
+                        });
                 });
 
                 if let Some(egui_state) = &mut self.egui_state {
@@ -1565,6 +2322,18 @@ impl ApplicationHandler for VeloceApp {
                 let paint_jobs =
                     context.tessellate(full_output.shapes, full_output.pixels_per_point);
                 self.target_fps = selected_fps;
+                self.face_tracking_sensitivity = selected_face_sensitivity;
+                if let Some(enabled) = requested_face_tracking {
+                    self.set_face_tracking_enabled(enabled);
+                }
+                if calibrate_face {
+                    self.calibrate_face_tracking();
+                }
+                if reset_zoom {
+                    self.reset_model_zoom();
+                } else if zoom_steps != 0.0 {
+                    self.adjust_model_zoom(zoom_steps);
+                }
 
                 if choose_model {
                     let mut dialog = rfd::FileDialog::new()
@@ -1672,6 +2441,8 @@ fn main() -> Result<()> {
     let mut app = VeloceApp {
         model_path,
         target_fps: 60,
+        face_tracking_status: "Seguimiento desactivado".to_owned(),
+        face_tracking_sensitivity: 1.0,
         ..Default::default()
     };
 
@@ -1709,6 +2480,41 @@ mod tests {
             spring.advance(1.0, 1.0 / 60.0, DRAG_STIFFNESS, DRAG_DAMPING);
         }
         assert!(spring.position > 0.75);
+    }
+
+    #[test]
+    fn face_motion_is_calibrated_clamped_and_wraps_angles() {
+        let center = FacePose {
+            yaw: std::f32::consts::PI - 0.1,
+            ..FacePose::default()
+        };
+        let pose = FacePose {
+            x: 0.7,
+            y: -0.5,
+            yaw: -std::f32::consts::PI + 0.1,
+            pitch: 0.6,
+            roll: -0.55,
+            mouth_open: 0.75,
+            eye_blink_left: 0.8,
+            eye_blink_right: 0.4,
+        };
+
+        let motion = face_motion_from_pose(pose, center, 1.0);
+        assert_eq!(motion.x, 1.0);
+        assert!((motion.y + 0.8).abs() < 0.001);
+        assert!((motion.yaw + 0.2 / 0.7).abs() < 0.001);
+        assert_eq!(motion.pitch, -1.0);
+        assert!((motion.roll + 1.0).abs() < 0.001);
+        assert_eq!(motion.mouth_open, 0.75);
+        assert_eq!(motion.eye_blink_left, 0.8);
+        assert_eq!(motion.eye_blink_right, 0.4);
+    }
+
+    #[test]
+    fn mouth_open_score_maps_to_a_usable_opening_range() {
+        assert_eq!(normalized_mouth_open(0.08), 0.0);
+        assert!((normalized_mouth_open(0.29) - 0.5).abs() < 0.001);
+        assert_eq!(normalized_mouth_open(0.8), 1.0);
     }
 
     #[test]
@@ -1756,6 +2562,120 @@ mod tests {
         assert_eq!(physics.outputs.len(), 1);
         assert_eq!(physics.outputs[0].parameter_index, 1);
         assert_eq!(physics.outputs[0].inputs[0].parameter_index, 0);
+    }
+
+    #[test]
+    fn physics_inputs_use_their_declared_normalization_channel() {
+        let parameters = vec![
+            CubismParameter {
+                index: 0,
+                id: "ParamAngleX".to_owned(),
+                value: 10.0,
+                minimum: -30.0,
+                maximum: 30.0,
+                default_value: 0.0,
+            },
+            CubismParameter {
+                index: 1,
+                id: "ParamHair".to_owned(),
+                value: 0.0,
+                minimum: -30.0,
+                maximum: 30.0,
+                default_value: 0.0,
+            },
+        ];
+        let json = serde_json::json!({
+            "PhysicsSettings": [{
+                "Input": [{
+                    "Source": {"Id": "ParamAngleX"},
+                    "Type": "X",
+                    "Weight": 100,
+                    "Reflect": false
+                }],
+                "Output": [{
+                    "Destination": {"Id": "ParamHair"},
+                    "VertexIndex": 0,
+                    "Scale": 1.0,
+                    "Weight": 100,
+                    "Reflect": true
+                }],
+                "Vertices": [{
+                    "Delay": 0.5,
+                    "Mobility": 0.7,
+                    "Acceleration": 1.0
+                }],
+                "Normalization": {
+                    "Position": {"Minimum": -20, "Default": 0, "Maximum": 20},
+                    "Angle": {"Minimum": -40, "Default": 0, "Maximum": 40}
+                }
+            }]
+        });
+
+        let physics = SecondaryPhysics::from_json(&json, &parameters).unwrap();
+        let input = &physics.outputs[0].inputs[0];
+        assert_eq!(input.normalization.maximum, 20.0);
+        assert_eq!(normalize_physics_input(10.0, input.normalization), 0.5);
+        assert!(physics.outputs[0].reflect);
+    }
+
+    #[test]
+    fn physics_output_scale_is_applied_in_parameter_units() {
+        let parameter = CubismParameter {
+            index: 0,
+            id: "ParamAngleY2".to_owned(),
+            value: 0.0,
+            minimum: -30.0,
+            maximum: 30.0,
+            default_value: 0.0,
+        };
+
+        assert_eq!(physics_output_value(&parameter, 12.0, 1.0), 12.0);
+        assert_eq!(physics_output_value(&parameter, 12.0, 0.5), 6.0);
+    }
+
+    #[test]
+    fn secondary_physics_springs_rebound_after_motion_stops() {
+        let mut spring = Spring::default();
+        for _ in 0..18 {
+            spring.advance(1.0, 1.0 / 60.0, 80.0, 11.9);
+        }
+        assert!(spring.position > 0.9);
+
+        for _ in 0..30 {
+            spring.advance(0.0, 1.0 / 60.0, 80.0, 11.9);
+        }
+        assert!(spring.position < 0.0);
+    }
+
+    #[test]
+    fn secondary_physics_settles_under_gravity_while_input_is_held() {
+        let mut spring = Spring::default();
+        let mut previous_input = Some(0.0);
+        advance_physics_spring(
+            &mut spring,
+            0.7,
+            &mut previous_input,
+            -1.0,
+            1.0,
+            1.0 / 60.0,
+            80.0,
+            18.0,
+        );
+        assert!(spring.position < 0.0);
+
+        for _ in 0..180 {
+            advance_physics_spring(
+                &mut spring,
+                0.7,
+                &mut previous_input,
+                -1.0,
+                1.0,
+                1.0 / 60.0,
+                80.0,
+                18.0,
+            );
+        }
+        assert!((spring.position + PHYSICS_GRAVITY_STRENGTH).abs() < 0.01);
     }
 
     #[test]

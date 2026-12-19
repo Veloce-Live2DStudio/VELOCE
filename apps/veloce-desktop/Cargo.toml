@@ -19,6 +19,10 @@ egui.workspace = true
 egui-winit.workspace = true
 rfd.workspace = true
 zip.workspace = true
+mediapipe.workspace = true
+nokhwa.workspace = true
+sha2.workspace = true
+ureq.workspace = true
 
 veloce-core = { path = "../../crates/veloce-core" }
 veloce-renderer = { path = "../../crates/veloce-renderer" }

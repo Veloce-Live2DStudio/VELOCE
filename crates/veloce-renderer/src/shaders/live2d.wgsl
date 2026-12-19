@@ -11,6 +11,7 @@ struct VertexOutput {
 
 struct DrawableUniforms {
     params: vec4<f32>,
+    offset: vec4<f32>,
     multiply_color: vec4<f32>,
     screen_color: vec4<f32>,
 };
@@ -34,7 +35,7 @@ var clip_sampler: sampler;
 fn vs_main(input: VertexInput) -> VertexOutput {
     var output: VertexOutput;
 
-    let position = input.position * uniforms.params.zw;
+    let position = input.position * uniforms.params.zw + uniforms.offset.xy;
     output.clip_position = vec4<f32>(position, 0.0, 1.0);
     output.mask_uv = vec2<f32>(
         position.x * 0.5 + 0.5,
