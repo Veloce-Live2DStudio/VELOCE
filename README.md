@@ -13,15 +13,17 @@ VELOCE es un prototipo de escritorio para cargar y visualizar modelos Live2D. Es
 - Biblioteca de modelos con búsqueda de subcarpetas y actualización automática. Las carpetas añadidas se recuerdan entre ejecuciones.
 - Lectura de geometría, parámetros, máscaras, orden de dibujo y texturas PNG.
 - Renderizado mediante `wgpu`, con mipmaps, máscaras alfa y MSAA cuando el adaptador lo permite.
-- Seguimiento de cabeza y cuerpo al arrastrar, seguimiento ocular, respiración y parpadeo.
-- Física secundaria aproximada basada en `physics3.json`.
+- Seguimiento facial opcional por webcam para controlar cabeza, cuerpo, apertura de boca y parpadeos.
+- Física secundaria aproximada basada en `physics3.json`, con inercia y gravedad para mantener el movimiento de pelo, manos y ropa.
 - Selector de límite de 25, 30 o 60 FPS y contador de FPS medidos.
+- Zoom con la rueda del mouse o los controles «-», «+» y «Ajustar» (50 % a 500 %).
 - Carga y actualización del modelo en un worker para mantener receptiva la ventana.
 
 ### Limitaciones conocidas
 
 - La física secundaria es una aproximación propia; no es el simulador oficial de Cubism.
-- No están implementados el tracking por cámara, la reproducción completa de motions y expresiones, la salida para OBS ni todas las funciones del editor oficial.
+- El face tracking requiere una webcam compatible con Windows Media Foundation. La primera activación necesita conexión a Internet para descargar el runtime y el modelo de detección.
+- No están implementadas la reproducción completa de motions y expresiones, la salida para OBS ni todas las funciones del editor oficial.
 - El soporte de texturas de esta versión está limitado a PNG.
 - La creación y subida final de recursos GPU se realiza en el hilo de renderizado y puede causar una pausa breve con modelos muy grandes.
 - El soporte está configurado actualmente para Windows x64.
@@ -90,9 +92,28 @@ El botón **Carpeta de modelos** abre esa ubicación. La aplicación también bu
 
 Para cargar un modelo correctamente, conserva su estructura de archivos: los recursos indicados por `model3.json` (por ejemplo, `.moc3`, texturas PNG y archivos de física) deben existir en sus rutas relativas. El repositorio no incluye modelos de prueba.
 
-## Ajustar la respuesta del movimiento
+## Seguimiento facial y movimiento
 
-En `apps/veloce-desktop/src/main.rs`, al inicio del archivo, se pueden ajustar las constantes:
+Activa **Face tracking** en el panel **Movimiento** para controlar el modelo con la webcam. La posición y orientación del rostro mueven la cabeza y el cuerpo; las expresiones detectadas controlan la apertura de la boca y los parpadeos. El parpadeo automático se mantiene activo.
+
+### Controles
+
+- **Activar face tracking:** inicia el seguimiento facial.
+- **Calibrar al centro:** establece la pose actual como posición neutral.
+- **Sensibilidad:** ajusta cuánto responde el modelo al movimiento.
+- Con el seguimiento desactivado, arrastra el modelo con el ratón. El zoom y el paneo funcionan en ambos modos.
+
+### Privacidad
+
+El análisis de la cámara se realiza localmente. VELOCE no guarda ni envía los cuadros de video. La primera activación descarga el runtime y el modelo oficial de detección facial; el modelo verificado se guarda en `%LOCALAPPDATA%\VELOCE\face-tracking`.
+
+### Física secundaria
+
+La física de `physics3.json` se aproxima mediante inercia y gravedad para que las partes configuradas por el modelo, como el pelo y la ropa, reaccionen al movimiento y vuelvan gradualmente a una posición de reposo. No sustituye al simulador oficial de Cubism.
+
+### Ajustes avanzados
+
+En `apps/veloce-desktop/src/main.rs` se pueden ajustar las constantes:
 
 - `DRAG_STIFFNESS` y `DRAG_DAMPING`: respuesta de cabeza y cuerpo.
 - `ROLL_STIFFNESS` y `ROLL_DAMPING`: inclinación.
@@ -129,6 +150,10 @@ Compila desde la raíz con Cargo y comprueba que el SDK sea de Windows x64. La D
 ### No aparece el modelo o no carga
 
 Selecciona el `model3.json` del modelo, no el `.moc3`. Revisa que estén presentes todos los recursos referenciados y que las texturas sean PNG. Para ZIP, confirma que incluya el modelo y sus recursos; por seguridad, se rechazan rutas de extracción que salgan de la carpeta de destino y archivos que excedan el límite de extracción de 2 GiB.
+
+### No funciona el face tracking
+
+Comprueba que haya una webcam disponible y habilitada para aplicaciones de escritorio en la configuración de privacidad de Windows. La descarga inicial del runtime y del modelo requiere conexión a Internet; el modelo se verifica antes de guardarse en `%LOCALAPPDATA%\VELOCE\face-tracking`.
 
 ### Pantalla negra, error al crear el renderer o pocos FPS
 

@@ -28,3 +28,7 @@ wgpu = "24"
 winit = "0.30"
 pollster = "0.4"
 zip = { version = "2.2", default-features = false, features = ["deflate"] }
+mediapipe = "0.1.0"
+nokhwa = { version = "0.10.11", default-features = false, features = ["decoding", "input-msmf"] }
+sha2 = "0.10"
+ureq = { version = "3", default-features = false, features = ["rustls"] }
